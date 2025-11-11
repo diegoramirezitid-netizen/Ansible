@@ -1,0 +1,108 @@
+---
+- name: Recolectar información completa de dispositivos de red
+  hosts: all
+  gather_facts: no
+  connection: network_cli
+  
+  vars:
+    output_dir: "/home/analyst/ansible/output"
+  
+  tasks:
+    # Configuración inicial
+    - name: Crear directorio de salida
+      delegate_to: localhost
+      run_once: true
+      file:
+        path: "{{ output_dir }}"
+        state: directory
+
+    - name: Configurar SSH para aceptar claves automáticamente
+      delegate_to: localhost
+      run_once: true
+      shell: |
+        mkdir -p ~/.ssh
+        chmod 700 ~/.ssh
+        for ip in 192.168.1.1 192.168.1.11 192.168.1.12; do
+          ssh-keyscan -H $ip >> ~/.ssh/known_hosts 2>/dev/null
+        done
+        echo "Host 192.168.1.*
+          StrictHostKeyChecking no
+          UserKnownHostsFile /dev/null
+          KexAlgorithms diffie-hellman-group1-sha1
+          HostKeyAlgorithms ssh-rsa
+          Ciphers aes128-cbc
+          ConnectTimeout 10" > ~/.ssh/config
+        chmod 600 ~/.ssh/config
+
+    # Recolección de información
+    - name: Obtener información básica del dispositivo
+      ios_facts:
+        gather_subset: min
+      register: device_facts
+
+    - name: Obtener interfaces con IP (optimizado)
+      ios_command:
+        commands: show ip interface brief
+      register: all_interfaces
+
+    - name: Filtrar solo interfaces activas o con IP
+      set_fact:
+        active_interfaces: "{{ all_interfaces.stdout[0].split('\n') | select('match', '^[A-Z]') | select('search', 'up') | list }}"
+
+    - name: Debug mostrar interfaces filtradas
+      debug:
+        msg: |
+          Interfaces activas en {{ inventory_hostname }}: {{ active_interfaces | length }}
+          {% for interface in active_interfaces %}
+          - {{ interface }}
+          {% endfor %}
+
+    - name: Crear encabezado del CSV
+      delegate_to: localhost
+      run_once: true
+      copy:
+        content: "Dispositivo,Hostname,Version,Modelo,Serial,Interfaz,IP_Address,Status,Protocol"
+        dest: "{{ output_dir }}/network_inventory.csv"
+      when: inventory_hostname == groups['all'][0]
+
+    - name: Agregar interfaces activas al CSV
+      delegate_to: localhost
+      lineinfile:
+        path: "{{ output_dir }}/network_inventory.csv"
+        line: "{{ inventory_hostname }},{{ device_facts.ansible_facts.ansible_net_hostname }},{{ device_facts.ansible_facts.ansible_net_version }},{{ device_facts.ansible_facts.ansible_net_model }},{{ device_facts.ansible_facts.ansible_net_serialnum }},{{ item | regex_replace('\\s+', ',') }}"
+        create: yes
+      loop: "{{ active_interfaces }}"
+      when: active_interfaces | length > 0
+
+    # Generar reportes adicionales
+    - name: Crear archivo de resumen por dispositivo
+      delegate_to: localhost
+      copy:
+        content: |
+          Dispositivo: {{ inventory_hostname }}
+          Hostname: {{ device_facts.ansible_facts.ansible_net_hostname }}
+          Modelo: {{ device_facts.ansible_facts.ansible_net_model }}
+          Versión IOS: {{ device_facts.ansible_facts.ansible_net_version }}
+          Número de Serie: {{ device_facts.ansible_facts.ansible_net_serialnum }}
+          Interfaces activas: {{ active_interfaces | length }}
+          
+          Interfaces activas:
+          {% for interface in active_interfaces %}
+          {{ interface }}
+          {% endfor %}
+        dest: "{{ output_dir }}/{{ inventory_hostname }}_summary.txt"
+
+  post_tasks:
+    - name: Mostrar resumen final optimizado
+      delegate_to: localhost
+      run_once: true
+      debug:
+        msg: |
+          ✅ INVENTARIO OPTIMIZADO COMPLETADO
+          📊 Archivo principal: {{ output_dir }}/network_inventory.csv
+          📋 Solo interfaces ACTIVAS
+          🔢 Dispositivos procesados: {{ groups['all'] | length }}
+          ⚡ Optimizado: Solo {{ active_interfaces | default([]) | length }} interfaces por dispositivo
+          
+          Para ver el resultado:
+          cat {{ output_dir }}/network_inventory.csv
